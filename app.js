@@ -18,8 +18,8 @@
     });
     const j = await res.json();
     if (!j.ok) {
-      if (/đăng nhập|hết hạn/i.test(j.error) && !body._retry) {
-        if (await silentAuth()) return api(action, { ...body, _retry: 1 });
+      if (/đăng nhập|hết hạn/i.test(j.error) && !body._retry && action !== 'taoPhien') {
+        if (await silentAuth()) { await upgradeSession(); return api(action, { ...body, _retry: 1 }); }
         setTk(''); showLogin(j.error);
       }
       throw new Error(j.error);
@@ -28,7 +28,13 @@
   }
   const setTk = v => { S.token = v || null; try { localStorage.setItem('vnd_tk', v || ''); } catch (e) {} };
   const getTk = () => { try { return localStorage.getItem('vnd_tk'); } catch (e) { return null; } };
-  const tokenOk = t => { try { return JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000 > Date.now() + 60000; } catch (e) { return false; } };
+  const isSess = t => /^vs1\./.test(t || '');
+  // Đổi đăng nhập Google (1 giờ) thành phiên app 90 ngày; máy chủ cũ chưa có thì giữ cách cũ
+  async function upgradeSession() {
+    if (!S.token || isSess(S.token) || CFG.API_URL === 'MOCK') return;
+    try { const r = await api('taoPhien'); if (r && isSess(r.phien)) setTk(r.phien); } catch (e) {}
+  }
+  const tokenOk = t => { if (isSess(t)) return true; try { return JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000 > Date.now() + 60000; } catch (e) { return false; } };
 
   // ---------------- Đăng nhập ----------------
   function showLogin(msg) {
@@ -41,7 +47,7 @@
     }
     const init = () => {
       if (!window.google?.accounts?.id) return setTimeout(init, 200);
-      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: true, callback: r => { setTk(r.credential); boot(); } });
+      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: true, callback: async r => { setTk(r.credential); await upgradeSession(); boot(); } });
       google.accounts.id.renderButton($('#gsi-btn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with', locale: 'vi' });
       google.accounts.id.prompt();
     };
@@ -69,6 +75,7 @@
       const first = !S.me;
       showMain(d.me); S.tasks = d.tasks; cSave('boot', d); render();
       if (first || !booted) { booted = true; handleDeepLink(); setTimeout(() => registerPush(false), 2500); }
+      if (!isSess(S.token)) upgradeSession();
     } catch (e) { if (!S.me) showLogin(e.message); else toast('Chưa cập nhật được: ' + e.message); }
     finally { syncing(false); }
   }
@@ -136,6 +143,9 @@
     const d = Math.round((h - today()) / 864e5);
     return d < 0 ? 'Trễ ' + (-d) + ' ngày' : d === 0 ? 'Hạn hôm nay' : d === 1 ? 'Hạn ngày mai' : 'Hạn ' + dm(t.han);
   }
+  const nextCheck = () => { const n = new Date(), d = new Date(n); d.setHours(7, 10, 0, 0); if (n >= d) d.setDate(d.getDate() + 1);
+    const td = today(), dd = new Date(d); dd.setHours(0, 0, 0, 0);
+    return '07:10 ' + (dd - td === 0 ? 'sáng nay' : 'sáng mai') + ' (' + String(d.getDate()).padStart(2, '0') + '/' + String(d.getMonth() + 1).padStart(2, '0') + ')'; };
   const TAG = { late: ['late', 'Quá hạn'], soon: ['soon', 'Sắp đến hạn'], open: ['', 'Đang làm'], wait: ['wait', 'Chờ kiểm tra'], done: ['done', 'Đã xong'] };
 
 
@@ -383,7 +393,7 @@
             <span class="plate">${esc(t.ma)}</span>
           </div>
           <p class="post-text">${esc(t.viec)}</p>
-          <div class="post-meta"><span class="tag ${cls}">${label}</span>${t.choToi ? '<span class="tag cho">Chờ bạn phản hồi</span>' : ''}<span>${t.soTraLoi ? t.soTraLoi + ' trao đổi' : 'Chưa có trao đổi'}</span></div>
+          <div class="post-meta"><span class="tag ${cls}">${label}${st === 'wait' ? ' · ' + nextCheck().split(' (')[0].replace(' sáng', '') : ''}</span>${t.choToi ? '<span class="tag cho">Chờ bạn phản hồi</span>' : ''}<span>${t.soTraLoi ? t.soTraLoi + ' trao đổi' : 'Chưa có trao đổi'}</span></div>
         </button>
         <div class="post-actions">
           <button data-ma="${esc(t.ma)}" data-go="reply">${icon('chat')}Trả lời</button>
@@ -415,13 +425,23 @@
     $('#t-plate').textContent = ma; $('#t-status').textContent = ''; $('#t-status').className = 'tag';
     resetComposer();
     const cached = S.tasks.find(t => t.ma === ma);
-    if (cached) { S.current = Object.assign({}, cached, { lichSu: null }); renderTask(); }
-    else $('#t-body').innerHTML = '<div class="card skel"></div>';
+    const saved = cLoad('t_' + ma);
+    if (saved) { S.current = Object.assign({}, saved, cached || {}, { lichSu: saved.lichSu }); renderTask(); }
+    else if (cached) { S.current = Object.assign({}, cached, { lichSu: null }); renderTask(); }
+    else { S.current = null; $('#t-body').innerHTML = '<div class="card skel"></div>'; }
+    if (go === 'reply') setTimeout(() => $('#reply-text').focus(), 50);
+    if (go === 'cam') openCam();
+    refreshTask(ma, !saved && !cached);
+  }
+  // Tải bản mới của việc ngầm; giữ các tin đang gửi trên máy
+  async function refreshTask(ma, showErr) {
     try {
-      S.current = await api('getTask', { ma }); renderTask(); $('#t-body').scrollTop = 0;
-      if (go === 'reply') $('#reply-text').focus();
-      if (go === 'cam') openCam();
-    } catch (e) { $('#t-body').innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+      const d = await api('getTask', { ma }); cSave('t_' + ma, d);
+      if (S.current && S.current.ma !== ma) return;
+      const pend = ((S.current && S.current.lichSu) || []).filter(m => m._p);
+      d.lichSu = (d.lichSu || []).concat(pend.filter(m => m._p !== 'sent'));
+      S.current = d; renderTask();
+    } catch (e) { if (showErr && !S.current) $('#t-body').innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
   }
   function renderTask() {
     const t = S.current; const st = state(t); const [cls, label] = TAG[st];
@@ -442,7 +462,7 @@
         ${t.canCu ? `<div class="note navy"><small>Vì sao / căn cứ</small>${esc(t.canCu)}</div>` : ''}
         ${t.traLoi ? `<div class="note navy"><small>Kết quả đã ghi</small>${esc(t.traLoi)}</div>` : ''}
         ${t.tlx ? `<div class="note"><small>Trợ Lý X xử lý</small>${esc(t.tlx)}</div>` : ''}
-        ${t.baoXong ? `<div class="note navy"><small>Tiến độ</small>${esc(t.baoXong)}</div>` : ''}
+        ${t.baoXong ? `<div class="note navy"><small>Tiến độ</small>${esc(t.baoXong)}${!t.ngayXong && /chờ Trợ Lý X kiểm/.test(t.baoXong) ? `<br><b>Trợ Lý X kiểm và trả lời lúc ${nextCheck()}</b>` : ''}</div>` : ''}
         ${canDone ? `<button type="button" class="btn-done" id="btn-done">${icon('check')}Báo đã làm xong</button>` : ''}
       </section>
       <section class="card comments">
@@ -455,16 +475,19 @@
               <div class="bubble"><b>${esc(m.nguoi)}</b><p>${esc(m.noiDung)}</p>
                 ${m.tep && m.tep.length ? `<div class="files">${m.tep.map(f => `<a class="file" href="${esc(f.url)}" target="_blank" rel="noopener">${icon('clip')}${esc(f.ten)}</a>`).join('')}</div>` : ''}
               </div>
-              <div class="cmt-sub"><span>${esc(when(m.thoiGian))}</span>${m.loai === 'Hỏi Trợ Lý X' ? '<span class="ask">Hỏi Trợ Lý X</span>' : ''}</div>
+              <div class="cmt-sub"><span>${m._p === 'sending' ? 'Đang gửi…' : m._p === 'fail' ? '<span class="due-late">Chưa gửi được</span>' : esc(when(m.thoiGian))}</span>${m.loai === 'Hỏi Trợ Lý X' ? '<span class="ask">Hỏi Trợ Lý X</span>' : ''}${m._p === 'fail' ? `<button type="button" class="link-btn" data-retry="${esc(m._id)}">Gửi lại</button>` : ''}</div>
             </div>
           </div>`).join('') || (t.lichSu === null ? '' : '<p class="hint" style="padding:0 4px 8px">Chưa có trao đổi. Viết trả lời hoặc gửi giấy tờ ở ô bên dưới.</p>')}
       </section></div>`;
     const bd = $('#btn-done');
     if (bd) bd.onclick = async () => {
       if (!confirm('Báo việc ' + t.ma + ' đã làm xong? Trợ Lý X kiểm tra rồi đóng việc.')) return;
-      bd.disabled = true;
-      try { const r = await api('markDone', { ma: t.ma }); t.baoXong = r.baoXong; renderTask(); toast('Đã báo làm xong ' + t.ma); loadTasks(); }
-      catch (e) { bd.disabled = false; toast(e.message); }
+      const n = new Date(), hm = String(n.getDate()).padStart(2, '0') + '/' + String(n.getMonth() + 1).padStart(2, '0') + ' ' + String(n.getHours()).padStart(2, '0') + ':' + String(n.getMinutes()).padStart(2, '0');
+      const tam = 'Đã làm – chờ Trợ Lý X kiểm (' + hm + ' ' + S.me.tenViec + ')';
+      const li = S.tasks.find(x => x.ma === t.ma);
+      t.baoXong = tam; if (li) li.baoXong = tam; renderTask(); render(); toast('Đã báo làm xong ' + t.ma);
+      api('markDone', { ma: t.ma }).then(r => { t.baoXong = r.baoXong; if (li) li.baoXong = r.baoXong; cSave('boot', { me: S.me, tasks: S.tasks }); if (S.current === t) renderTask(); })
+        .catch(e => { if (/đã được đóng/.test(e.message)) return; t.baoXong = ''; if (li) li.baoXong = ''; if (S.current === t) renderTask(); render(); toast('Chưa báo xong được ' + t.ma + ': ' + e.message); });
     };
   }
 
@@ -472,7 +495,6 @@
   const ta = $('#reply-text');
   ta.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'; });
   function resetComposer() {
-    S.attach.forEach(a => a.url && URL.revokeObjectURL(a.url));
     S.attach = []; ta.value = ''; ta.style.height = 'auto'; renderAttach();
     $('#progress').hidden = true; $('#btn-send').disabled = false;
     $$('#composer input[name=loai]')[0].checked = true;
@@ -530,10 +552,10 @@
     return new Promise(res => {
       const img = new Image(); const url = URL.createObjectURL(file);
       img.onload = () => {
-        const k = Math.min(1, 1800 / Math.max(img.width, img.height));
+        const k = Math.min(1, 1600 / Math.max(img.width, img.height));
         const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
-        res({ w: c.width, h: c.height, dataUrl: c.toDataURL('image/jpeg', 0.78) });
+        res({ w: c.width, h: c.height, dataUrl: c.toDataURL('image/jpeg', 0.72) });
       };
       img.onerror = () => { URL.revokeObjectURL(url); res(null); };
       img.src = url;
@@ -541,26 +563,19 @@
   }
   const b64 = d => d.split(',')[1];
   const fileB64 = f => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(b64(r.result)); r.onerror = no; r.readAsDataURL(f); });
-  async function buildUploads() {
-    const imgs = S.attach.filter(a => a.isImg), others = S.attach.filter(a => !a.isImg), out = [];
-    const ma = S.current.ma, stamp = new Date().toISOString().slice(0, 10);
-    if (imgs.length >= 2 && $('#merge-pdf').checked && window.jspdf) {
+  async function buildUploads(ma, files, merge) {
+    const imgs = files.filter(a => a.isImg), others = files.filter(a => !a.isImg), out = [];
+    const stamp = new Date().toISOString().slice(0, 10);
+    const comp = await Promise.all(imgs.map(a => compress(a.file)));   // nén song song
+    if (merge && window.jspdf) {
       const { jsPDF } = window.jspdf; let pdf = null;
-      for (let i = 0; i < imgs.length; i++) {
-        progress(i, imgs.length, 'Đang gộp trang ' + (i + 1) + '/' + imgs.length);
-        const c = await compress(imgs[i].file); if (!c) continue;
+      comp.filter(Boolean).forEach(c => {
         const o = c.w > c.h ? 'l' : 'p';
         if (!pdf) pdf = new jsPDF({ orientation: o, unit: 'px', format: [c.w, c.h], compress: true }); else pdf.addPage([c.w, c.h], o);
         pdf.addImage(c.dataUrl, 'JPEG', 0, 0, c.w, c.h);
-      }
+      });
       if (pdf) out.push({ ten: ma + '_' + stamp + '_' + imgs.length + 'trang.pdf', mime: 'application/pdf', base64: b64(pdf.output('datauristring')) });
-    } else {
-      for (let i = 0; i < imgs.length; i++) {
-        progress(i, imgs.length, 'Đang nén ảnh ' + (i + 1) + '/' + imgs.length);
-        const c = await compress(imgs[i].file);
-        if (c) out.push({ ten: ma + '_' + stamp + '_anh' + (i + 1) + '.jpg', mime: 'image/jpeg', base64: b64(c.dataUrl) });
-      }
-    }
+    } else comp.forEach((c, i) => { if (c) out.push({ ten: ma + '_' + stamp + '_anh' + (i + 1) + '.jpg', mime: 'image/jpeg', base64: b64(c.dataUrl) }); });
     for (const a of others) {
       if (a.file.size > 25 * 1024 * 1024) throw new Error('Tệp "' + a.name + '" lớn hơn 25 MB');
       out.push({ ten: a.name, mime: a.type || 'application/octet-stream', base64: await fileB64(a.file) });
@@ -569,21 +584,53 @@
   }
   function progress(i, n, txt) { $('#progress').hidden = false; $('#progress-bar').style.width = Math.round(i / Math.max(n, 1) * 100) + '%'; $('#progress-txt').textContent = txt; }
 
-  $('#composer').addEventListener('submit', async e => {
+  // Gửi ngầm: tin hiện ngay trên màn hình, app tự nén ảnh và gửi phía sau (gửi lần lượt để giữ đúng thứ tự)
+  const OUT = []; let outBusy = false;
+  $('#composer').addEventListener('submit', e => {
     e.preventDefault();
     const noiDung = ta.value.trim(), loai = $('#composer input[name=loai]:checked').value;
     if (!noiDung && !S.attach.length) { toast('Viết trả lời hoặc thêm ảnh, tệp trước khi gửi'); ta.focus(); return; }
-    $('#btn-send').disabled = true;
-    try {
-      const ups = S.attach.length ? await buildUploads() : []; const ids = [];
-      for (let i = 0; i < ups.length; i++) { progress(i, ups.length, 'Đang tải lên ' + (i + 1) + '/' + ups.length); ids.push((await api('upload', { ma: S.current.ma, ...ups[i] })).id); }
-      progress(1, 1, 'Đang gửi');
-      await api('reply', { ma: S.current.ma, noiDung, loai, tepIds: ids });
-      toast(ups.length ? 'Đã gửi kèm ' + ups.length + ' tệp' : 'Đã gửi');
-      const ma = S.current.ma; resetComposer();
-      S.current = await api('getTask', { ma }); renderTask(); $('#t-body').scrollTop = 1e6; loadTasks();
-    } catch (err) { toast('Chưa gửi được: ' + err.message); $('#btn-send').disabled = false; $('#progress').hidden = true; }
+    if (!S.current) { toast('Đang mở việc, thử lại sau 1 giây'); return; }
+    const t = S.current, files = S.attach.slice(), merge = files.filter(a => a.isImg).length >= 2 && $('#merge-pdf').checked;
+    const msg = { _id: 'm' + Date.now(), _p: 'sending', nguoi: S.me.tenViec, loai, thoiGian: '',
+      noiDung: noiDung + (files.length ? (noiDung ? '\n' : '') + '[Kèm ' + (merge ? 1 + files.filter(a => !a.isImg).length : files.length) + ' tệp]' : ''),
+      tep: files.map(a => ({ ten: a.name, url: a.url || '#' })) };
+    t.lichSu = (t.lichSu || []).concat(msg);
+    const li = S.tasks.find(x => x.ma === t.ma); if (li) { li.soTraLoi = (li.soTraLoi || 0) + 1; li.choToi = false; }
+    S.attach = []; ta.value = ''; ta.style.height = 'auto'; renderAttach(); $$('#composer input[name=loai]')[0].checked = true;
+    renderTask(); $('#t-body').scrollTop = 1e6; render();
+    OUT.push({ ma: t.ma, noiDung, loai, files, merge, msg }); pump();
   });
+  async function pump() {
+    if (outBusy) return; outBusy = true;
+    try {
+      while (OUT.length) {
+        const job = OUT[0];
+        try {
+          const tep = job.files.length ? await buildUploads(job.ma, job.files, job.merge) : [];
+          try { await api('guiTraLoi', { ma: job.ma, noiDung: job.noiDung, loai: job.loai, tep }); }
+          catch (x) {
+            if (!/Không có chức năng/.test(x.message)) throw x;   // máy chủ cũ: gửi từng tệp rồi trả lời
+            const ids = await Promise.all(tep.map(f => api('upload', { ma: job.ma, ...f }).then(r => r.id)));
+            await api('reply', { ma: job.ma, noiDung: job.noiDung, loai: job.loai, tepIds: ids });
+          }
+          job.msg._p = 'sent'; OUT.shift();
+          toast(tep.length ? 'Đã gửi kèm ' + tep.length + ' tệp' : 'Đã gửi');
+          if (S.current && S.current.ma === job.ma) refreshTask(job.ma);
+        } catch (err) {
+          job.msg._p = 'fail'; job.msg._job = job; OUT.shift();
+          toast('Chưa gửi được: ' + err.message);
+          if (S.current && S.current.ma === job.ma) renderTask();
+        }
+      }
+    } finally { outBusy = false; cSave('boot', { me: S.me, tasks: S.tasks }); }
+  }
+  document.addEventListener('click', e => {
+    const b = e.target.closest('[data-retry]'); if (!b || !S.current) return;
+    const m = (S.current.lichSu || []).find(x => x._id === b.dataset.retry); if (!m || !m._job) return;
+    m._p = 'sending'; renderTask(); OUT.push(m._job); pump();
+  });
+  window.addEventListener('beforeunload', e => { if (OUT.length || outBusy) { e.preventDefault(); e.returnValue = ''; } });
 
   // ---------------- Giao việc mới ----------------
   $('#fab-new').onclick = () => {
@@ -629,9 +676,11 @@
     history.pushState({ s: 'acct' }, ''); $('#acct-menu').hidden = false;
   };
   $('#acct-menu').addEventListener('click', async e => {
-    const b = e.target.closest('[data-act="logout"]');
+    const b = e.target.closest('[data-act="logout"],[data-act="logout-all"]');
     if (!b) { if (e.target === $('#acct-menu')) history.back(); return; }
+    if (b.dataset.act === 'logout-all' && !confirm('Đăng xuất tài khoản này trên MỌI điện thoại, máy tính?')) return;
     b.disabled = true;
+    try { if (isSess(S.token)) await api(b.dataset.act === 'logout-all' ? 'dangXuatMoiNoi' : 'dangXuat'); } catch (x) {}
     // Ngừng nhận thông báo của tài khoản này trên máy này
     try { if (window.firebase && firebase.apps.length) await firebase.messaging().deleteToken(); } catch (x) {}
     try { localStorage.removeItem('vnd_push'); } catch (x) {}
