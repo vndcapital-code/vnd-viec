@@ -18,7 +18,10 @@
     });
     const j = await res.json();
     if (!j.ok) {
-      if (/đăng nhập|hết hạn/i.test(j.error) && !body._retry && action !== 'taoPhien') {
+      // Đã xác minh nhưng chưa được duyệt / chưa đăng ký / bị khóa: chuyển sang màn hình tương ứng
+      if (j.code && GUEST_CODES.includes(j.code) && !body._noRoute) { routeGuest(j.code, j.error); const e = new Error(j.error); e.handled = true; e.code = j.code; throw e; }
+      if (j.code) { const e = new Error(j.error); e.code = j.code; throw e; }
+      if (/đăng nhập|hết hạn/i.test(j.error) && !body._retry && !['taoPhien', 'dangNhap', 'guiMaEmail'].includes(action)) {
         if (await silentAuth()) { await upgradeSession(); return api(action, { ...body, _retry: 1 }); }
         setTk(''); showLogin(j.error);
       }
@@ -36,22 +39,162 @@
   }
   const tokenOk = t => { if (isSess(t)) return true; try { return JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).exp * 1000 > Date.now() + 60000; } catch (e) { return false; } };
 
-  // ---------------- Đăng nhập ----------------
-  function showLogin(msg) {
-    $('#scr-login').hidden = false; $('#scr-main').hidden = true; $('#scr-task').hidden = true; $('#scr-new').hidden = true;
+  // ---------------- Đăng nhập / Đăng ký ----------------
+  // Cách vào: Gmail, email bất kỳ có mã 6 số gửi về email, Facebook. Tài khoản mới phải chờ Quản trị duyệt (máy chủ chặn).
+  const GUEST_CODES = ['CHUA_DANG_KY', 'CHO_DUYET', 'KHOA'];
+  const TOP = ['#scr-login', '#scr-reg', '#scr-wait', '#scr-main', '#scr-task', '#scr-new', '#scr-duyet'];
+  const only = id => TOP.forEach(x => { const el = $(x); if (el) el.hidden = x !== id; });
+  const L = { mode: 'in', email: '', busy: false, guest: null };
+  const FB_ID = String(CFG.FB_APP_ID || '');
+  const appUrl = () => location.origin + location.pathname;
+  function setMode(m) {
+    L.mode = m === 'up' ? 'up' : 'in';
+    $$('#scr-login input[name="mode"]').forEach(r => r.checked = r.value === L.mode);
+    $('#login-lead').textContent = L.mode === 'up'
+      ? 'Tạo tài khoản bằng Gmail, Facebook hoặc email bất kỳ. Chủ tịch duyệt xong bạn mới xem được việc.'
+      : 'Giao việc, trả lời và gửi giấy tờ của VND Capital.';
+    $('#btn-fb span').textContent = 'Tiếp tục với Facebook';
+    renderGsi();
+  }
+  $('#scr-login').addEventListener('change', e => { if (e.target.name === 'mode') setMode(e.target.value); });
+  function renderGsi() {
+    if (CFG.API_URL === 'MOCK') return;
+    const init = () => {
+      if (!window.google?.accounts?.id) return setTimeout(init, 200);
+      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: L.mode === 'in', callback: r => loginWith('google', { credential: r.credential }) });
+      $('#gsi-btn').innerHTML = '';
+      google.accounts.id.renderButton($('#gsi-btn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: L.mode === 'up' ? 'signup_with' : 'signin_with', locale: 'vi', width: 300 });
+      if (L.mode === 'in') google.accounts.id.prompt();
+    };
+    init();
+  }
+  function showLogin(msg, mode) {
+    only('#scr-login');
     $('#login-msg').textContent = msg || '';
+    $('#btn-fb').hidden = !FB_ID;
     if (CFG.API_URL === 'MOCK') {
       $('#gsi-btn').innerHTML = '<button class="btn-primary" id="mock-in">Đăng nhập thử</button>';
       $('#mock-in').onclick = () => { S.token = 'mock'; boot(); };
       return;
     }
-    const init = () => {
-      if (!window.google?.accounts?.id) return setTimeout(init, 200);
-      google.accounts.id.initialize({ client_id: CFG.GOOGLE_CLIENT_ID, auto_select: true, callback: async r => { setTk(r.credential); await upgradeSession(); boot(); } });
-      google.accounts.id.renderButton($('#gsi-btn'), { theme: 'filled_blue', size: 'large', shape: 'pill', text: 'signin_with', locale: 'vi' });
-      google.accounts.id.prompt();
-    };
-    init();
+    setMode(mode || L.mode);
+  }
+  const loginMsg = m => { $('#login-msg').textContent = m || ''; };
+  async function loginWith(cach, extra) {
+    if (L.busy) return; L.busy = true; loginMsg('');
+    $$('#scr-login button').forEach(b => b.disabled = true);
+    try {
+      const r = await api('dangNhap', { cach, ...extra });
+      setTk(r.phien); L.guest = r;
+      if (r.trangThai === 'ok') { only('#scr-main'); return boot(); }
+      if (r.trangThai === 'cho') return showWait();
+      showReg(r, L.mode === 'in' ? 'Tài khoản này chưa đăng ký. Điền thông tin dưới đây để gửi đăng ký.' : '');
+    } catch (e) { if (!e.handled) loginMsg(e.message); }
+    finally { L.busy = false; $$('#scr-login button').forEach(b => b.disabled = false); }
+  }
+  // Email có mã xác minh
+  const reMail = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i;
+  async function sendCode(again) {
+    const em = again ? L.email : $('#in-email').value.trim().toLowerCase();
+    if (!reMail.test(em)) { loginMsg('Email chưa đúng dạng, ví dụ: ten@gmail.com'); $('#in-email').focus(); return; }
+    const b = again ? $('#btn-resend') : $('#btn-sendcode'); b.disabled = true; loginMsg('');
+    try {
+      const r = await api('guiMaEmail', { email: em });
+      L.email = em; $('#email-form').hidden = true; $('#code-form').hidden = false;
+      $('#code-hint').textContent = 'Đã gửi mã 6 số tới ' + em + '. Mã dùng được ' + r.phut + ' phút. Không thấy thư thì xem mục Thư rác.';
+      $('#in-code').value = ''; $('#in-code').focus();
+    } catch (e) { loginMsg(e.message); }
+    finally { b.disabled = false; }
+  }
+  $('#email-form').addEventListener('submit', e => { e.preventDefault(); sendCode(false); });
+  $('#btn-resend').onclick = () => sendCode(true);
+  $('#btn-chgmail').onclick = () => { $('#code-form').hidden = true; $('#email-form').hidden = false; loginMsg(''); $('#in-email').focus(); };
+  $('#in-code').addEventListener('input', e => { e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6); });
+  $('#code-form').addEventListener('submit', e => {
+    e.preventDefault();
+    const ma = $('#in-code').value.trim();
+    if (!/^\d{6}$/.test(ma)) { loginMsg('Mã gồm đúng 6 chữ số'); return; }
+    loginWith('email', { email: L.email, ma });
+  });
+  // Facebook: chuyển sang trang đăng nhập của Facebook rồi quay về app (chạy được cả khi cài app trên màn hình chính)
+  $('#btn-fb').onclick = () => {
+    if (!FB_ID) return;
+    const st = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    try { sessionStorage.setItem('vnd_fb_st', st); sessionStorage.setItem('vnd_fb_mode', L.mode); } catch (e) {}
+    location.href = 'https://www.facebook.com/v21.0/dialog/oauth?client_id=' + encodeURIComponent(FB_ID) +
+      '&redirect_uri=' + encodeURIComponent(appUrl()) + '&response_type=token&scope=public_profile&state=' + st;
+  };
+  function fbReturn() {
+    if (!/access_token=|error=/.test(location.hash)) return false;
+    const h = new URLSearchParams(location.hash.slice(1)); let st = null, md = 'in';
+    try { st = sessionStorage.getItem('vnd_fb_st'); md = sessionStorage.getItem('vnd_fb_mode') || 'in'; sessionStorage.removeItem('vnd_fb_st'); } catch (e) {}
+    history.replaceState(null, '', location.pathname);
+    L.mode = md;
+    if (!h.get('access_token')) { showLogin('Bạn chưa cho phép đăng nhập bằng Facebook.'); return true; }
+    if (!st || h.get('state') !== st) { showLogin('Đăng nhập Facebook không hợp lệ, thử lại.'); return true; }
+    showLogin('Đang đăng nhập bằng Facebook…');
+    loginWith('facebook', { accessToken: h.get('access_token') });
+    return true;
+  }
+  // Điền thông tin đăng ký
+  const CACH_TXT = { google: 'Gmail', email: 'email', facebook: 'Facebook' };
+  function showReg(g, note) {
+    g = g || L.guest || {};
+    only('#scr-reg');
+    const f = $('#reg-form');
+    if (!f.elements.hoTen.value && g.ten) f.elements.hoTen.value = g.ten;
+    if (g.dangKy) { f.elements.hoTen.value = g.dangKy.hoTen || f.elements.hoTen.value; f.elements.sdt.value = g.dangKy.sdt || ''; }
+    const who = g.email ? g.email : (CACH_TXT[g.cach] ? 'tài khoản ' + CACH_TXT[g.cach] : 'tài khoản này');
+    $('#reg-lead').textContent = (note ? note + ' ' : '') + 'Đăng ký bằng ' + who + '.';
+    $('#reg-err').textContent = '';
+  }
+  const normPhone = v => { let t = String(v || '').replace(/[\s.\-()]/g, ''); if (/^\+84\d{9}$/.test(t)) t = '0' + t.slice(3); return t; };
+  $('#reg-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target, hoTen = f.elements.hoTen.value.replace(/\s+/g, ' ').trim(), sdt = normPhone(f.elements.sdt.value), err = $('#reg-err');
+    err.textContent = '';
+    if (hoTen.length < 2 || /[\d<>{}\[\]\\\/|@#$%^*=+~`"]/.test(hoTen)) { err.textContent = 'Họ tên cần 2–60 chữ cái, không có số hay ký hiệu'; f.elements.hoTen.focus(); return; }
+    if (sdt && !/^0\d{9}$/.test(sdt)) { err.textContent = 'Số điện thoại cần đúng 10 số, bắt đầu bằng 0'; f.elements.sdt.focus(); return; }
+    const b = f.querySelector('[type=submit]'); b.disabled = true;
+    try {
+      const r = await api('dangKy', { hoTen, sdt });
+      if (r.trangThai === 'ok') { only('#scr-main'); return boot(); }
+      showWait(r.capNhat ? 'Đã cập nhật thông tin đăng ký.' : '');
+    } catch (x) { if (!x.handled) err.textContent = x.message; }
+    finally { b.disabled = false; }
+  });
+  // Chờ duyệt
+  function showWait(msg) { only('#scr-wait'); $('#wait-err').textContent = ''; if (msg) toast(msg); }
+  $('#btn-recheck').onclick = async () => {
+    const b = $('#btn-recheck'); b.disabled = true; $('#wait-err').textContent = '';
+    try {
+      const r = await api('trangThaiTK');
+      if (r.trangThai === 'ok') { only('#scr-main'); toast('Tài khoản đã được duyệt'); return boot(); }
+      L.guest = r;
+      if (r.trangThai === 'moi') return showReg(r, 'Đăng ký trước của bạn không được duyệt. Bạn có thể gửi lại.');
+      $('#wait-err').textContent = 'Chưa được duyệt. Bạn có thể nhắn Chủ tịch để được duyệt sớm.';
+    } catch (e) { if (!e.handled) $('#wait-err').textContent = e.message; }
+    finally { b.disabled = false; }
+  };
+  async function guestLogout() {
+    try { if (isSess(S.token)) await api('dangXuat', { _noRoute: 1 }); } catch (x) {}
+    try { if (window.google?.accounts?.id) google.accounts.id.disableAutoSelect(); } catch (x) {}
+    setTk(''); cClear(); S.me = null; L.guest = null; booted = false;
+    $('#reg-form').reset(); $('#code-form').hidden = true; $('#email-form').hidden = false;
+    showLogin('');
+  }
+  document.addEventListener('click', async e => {
+    const b = e.target.closest('#scr-reg [data-act], #scr-wait [data-act]'); if (!b) return;
+    if (b.dataset.act === 'other') return guestLogout();
+    if (b.dataset.act === 'edit') {
+      try { const r = await api('trangThaiTK'); if (r.trangThai === 'ok') { only('#scr-main'); return boot(); } L.guest = r; showReg(r); } catch (x) { if (!x.handled) toast(x.message); }
+    }
+  });
+  function routeGuest(code, msg) {
+    S.me = null; booted = false; cClear();
+    if (code === 'CHO_DUYET') return showWait();
+    if (code === 'CHUA_DANG_KY') { api('trangThaiTK', { _noRoute: 1 }).then(r => { L.guest = r; showReg(r); }).catch(() => showReg(L.guest)); return; }
+    setTk(''); showLogin(msg);   // KHOA
   }
 
   // Bộ nhớ trên máy: mở app hiện ngay dữ liệu lần trước, rồi cập nhật ngầm từ máy chủ
@@ -64,7 +207,7 @@
     $('#me-avatar').textContent = initials(me.tenViec);
     $('#me-avatar').className = 'avatar sm ' + avClass(me.tenViec);
     buildTabbar();
-    $('#scr-login').hidden = true; $('#scr-main').hidden = false;
+    ['#scr-login', '#scr-reg', '#scr-wait'].forEach(x => $(x).hidden = true); $('#scr-main').hidden = false;
     $('#fab-new').hidden = !(isAdmin() && S.tab === 'viec');
   }
   let booted = false;
@@ -76,7 +219,7 @@
       showMain(d.me); S.tasks = d.tasks; cSave('boot', d); render();
       if (first || !booted) { booted = true; handleDeepLink(); setTimeout(() => registerPush(false), 2500); }
       if (!isSess(S.token)) upgradeSession();
-    } catch (e) { if (!S.me) showLogin(e.message); else toast('Chưa cập nhật được: ' + e.message); }
+    } catch (e) { if (e.handled) return; if (!S.me) showLogin(e.message); else toast('Chưa cập nhật được: ' + e.message); }
     finally { syncing(false); }
   }
   // Phiên Google hết hạn (1 giờ): lấy phiên mới ngầm, không bắt đăng nhập lại
@@ -123,6 +266,7 @@
     if (!$('#plus-menu').hidden) return ($('#plus-menu').hidden = true);
     if (!$('#acct-menu').hidden) return ($('#acct-menu').hidden = true);
     if (!$('#scr-new').hidden) return ($('#scr-new').hidden = true);
+    if (!$('#scr-duyet').hidden) return ($('#scr-duyet').hidden = true);
     $('#scr-task').hidden = true;
   });
 
@@ -671,11 +815,13 @@
   $('#me-avatar').onclick = () => {
     if (!S.me) return;
     $('#acct-av').textContent = initials(S.me.tenViec); $('#acct-av').className = 'avatar ' + avClass(S.me.tenViec);
-    $('#acct-name').textContent = S.me.ten || S.me.tenViec; $('#acct-mail').textContent = S.me.email;
+    $('#acct-name').textContent = S.me.ten || S.me.tenViec; $('#acct-mail').textContent = /^fb:/.test(S.me.email) ? 'Đăng nhập bằng Facebook' : S.me.email;
     $('#acct-role').textContent = 'Vai trò: ' + S.me.vaiTro;
+    $('#acct-duyet').hidden = !isAdmin(); $('#acct-duyet-n').textContent = S.me.choDuyet ? '(' + S.me.choDuyet + ')' : '';
     history.pushState({ s: 'acct' }, ''); $('#acct-menu').hidden = false;
   };
   $('#acct-menu').addEventListener('click', async e => {
+    if (e.target.closest('[data-act="duyet"]')) { $('#acct-menu').hidden = true; history.replaceState({ s: 'duyet' }, ''); openDuyet(true); return; }
     const b = e.target.closest('[data-act="logout"],[data-act="logout-all"]');
     if (!b) { if (e.target === $('#acct-menu')) history.back(); return; }
     if (b.dataset.act === 'logout-all' && !confirm('Đăng xuất tài khoản này trên MỌI điện thoại, máy tính?')) return;
@@ -691,8 +837,82 @@
     $$('main.tab').forEach(m => m.hidden = m.id !== 'tab-viec');
     $('#feed').innerHTML = ''; $('#gsi-btn').innerHTML = '';
     history.replaceState(null, '', location.pathname);
-    showLogin('Đã đăng xuất. Chọn tài khoản Google để đăng nhập.');
+    showLogin('Đã đăng xuất.', 'in');
   });
+
+  // ---------------- Duyệt tài khoản (chỉ Quản trị; máy chủ kiểm lại mọi điều kiện) ----------------
+  // Nếu "Người mới": nhập Tên trong Giao việc (không trùng người có sẵn) + chọn Vai trò.
+  // Nếu "Người đã có": chỉ chọn người; vai trò tự lấy đúng vai trò hiện tại của người đó, không chọn được vai trò khác.
+  const D = { data: null };
+  async function openDuyet(push) {
+    if (!isAdmin()) return;
+    if (push !== false && $('#scr-duyet').hidden) history.pushState({ s: 'duyet' }, '');
+    $('#scr-duyet').hidden = false;
+    const box = $('#duyet-list');
+    if (!D.data) box.innerHTML = '<div class="card form-card"><p class="hint">Đang tải…</p></div>';
+    try { D.data = await api('dsDangKy'); renderDuyet(); }
+    catch (e) { box.innerHTML = `<div class="card form-card"><p class="err">${esc(e.message)}</p></div>`; }
+  }
+  const fmtTime = t => { const m = String(t || '').match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/); return m ? `${m[3]}/${m[2]}${m[4] ? ' ' + m[4] + ':' + m[5] : ''}` : ''; };
+  function renderDuyet() {
+    const d = D.data, box = $('#duyet-list');
+    S.me.choDuyet = d.ds.length; renderPushCard();
+    if (!d.ds.length) { box.innerHTML = '<div class="card form-card"><p class="hint">Không còn tài khoản nào chờ duyệt.</p></div>'; return; }
+    const optsNguoi = d.nguoi.map(p => `<option value="${esc(p.tenViec)}" data-vt="${esc(p.vaiTro)}">${esc(p.tenViec)} (${esc(p.vaiTro)})</option>`).join('');
+    const optsVt = d.vaiTro.map(v => `<option value="${esc(v)}"${v === 'Nhân viên' ? ' selected' : ''}>${esc(v)}</option>`).join('');
+    box.innerHTML = d.ds.map((r, i) => `
+      <form class="card form-card duyet" data-i="${i}" novalidate>
+        <div class="duyet-head"><b>${esc(r.hoTen)}</b><small>${esc(r.cach)} · ${esc(fmtTime(r.thoiGian))}</small></div>
+        <p class="hint">${r.email ? esc(r.email) : 'Không có email'}${r.sdt ? ' · ' + esc(r.sdt) : ''}</p>
+        <div class="seg duyet-kieu" role="radiogroup" aria-label="Loại tài khoản">
+          <label><input type="radio" name="kieu" value="moi" checked><span>Người mới</span></label>
+          <label><input type="radio" name="kieu" value="cu"${d.nguoi.length ? '' : ' disabled'}><span>Người đã có</span></label>
+        </div>
+        <div class="k-moi">
+          <label class="field"><span>Tên trong Giao việc</span><input name="tenViec" maxlength="40" value="${esc(r.hoTen)}"></label>
+          <label class="field"><span>Vai trò</span><select name="vaiTro">${optsVt}</select></label>
+        </div>
+        <div class="k-cu" hidden>
+          <label class="field"><span>Thêm cách đăng nhập cho người</span><select name="nguoi"><option value="">Chọn người</option>${optsNguoi}</select></label>
+          <p class="hint vt-cu"></p>
+        </div>
+        <p class="err" role="alert"></p>
+        <div class="row2 duyet-btns"><button type="button" class="btn-ghost" data-act="tuchoi">Từ chối</button><button type="submit" class="btn-primary">Duyệt</button></div>
+      </form>`).join('');
+  }
+  $('#duyet-list').addEventListener('change', e => {
+    const f = e.target.closest('form.duyet'); if (!f) return;
+    if (e.target.name === 'kieu') { const cu = e.target.value === 'cu'; f.querySelector('.k-moi').hidden = cu; f.querySelector('.k-cu').hidden = !cu; }
+    if (e.target.name === 'nguoi') { const o = e.target.selectedOptions[0]; f.querySelector('.vt-cu').textContent = o && o.dataset.vt ? 'Vai trò giữ như hiện tại: ' + o.dataset.vt : ''; }
+    f.querySelector('.err').textContent = '';
+  });
+  $('#duyet-list').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target, r = D.data.ds[+f.dataset.i], err = f.querySelector('.err'), kieu = f.elements.kieu.value;
+    const body = { id: r.id, kieu };
+    if (kieu === 'moi') {
+      body.tenViec = f.elements.tenViec.value.replace(/\s+/g, ' ').trim(); body.vaiTro = f.elements.vaiTro.value;
+      if (body.tenViec.length < 2) { err.textContent = 'Nhập Tên trong Giao việc (ít nhất 2 ký tự)'; return f.elements.tenViec.focus(); }
+      if (D.data.nguoi.some(p => p.tenViec.toLowerCase() === body.tenViec.toLowerCase())) { err.textContent = 'Đã có người tên này. Chọn "Người đã có" nếu đúng là người đó, hoặc đặt tên khác.'; return f.elements.tenViec.focus(); }
+      if (!D.data.vaiTro.includes(body.vaiTro)) { err.textContent = 'Chọn vai trò'; return; }
+      if (body.vaiTro === 'Quản trị' && !confirm('Cấp quyền Quản trị cho ' + r.hoTen + '? Người này sẽ xem được mọi việc, báo cáo và duyệt tài khoản.')) return;
+    } else {
+      body.tenViec = f.elements.nguoi.value;
+      if (!body.tenViec) { err.textContent = 'Chọn người đã có'; return f.elements.nguoi.focus(); }
+    }
+    $$('button', f).forEach(b => b.disabled = true);
+    try { const x = await api('duyetDangKy', body); toast('Đã duyệt ' + r.hoTen + ' → ' + x.tenViec + ' (' + x.vaiTro + ')'); D.data = null; openDuyet(false); boot(); }
+    catch (x) { err.textContent = x.message; $$('button', f).forEach(b => b.disabled = false); }
+  });
+  $('#duyet-list').addEventListener('click', async e => {
+    const b = e.target.closest('[data-act="tuchoi"]'); if (!b) return;
+    const f = b.closest('form.duyet'), r = D.data.ds[+f.dataset.i];
+    if (!confirm('Từ chối đăng ký của ' + r.hoTen + '? Người này sẽ không vào được app.')) return;
+    $$('button', f).forEach(x => x.disabled = true);
+    try { await api('tuChoiDangKy', { id: r.id }); toast('Đã từ chối ' + r.hoTen); D.data = null; openDuyet(false); }
+    catch (x) { f.querySelector('.err').textContent = x.message; $$('button', f).forEach(x => x.disabled = false); }
+  });
+  document.addEventListener('click', e => { if (e.target.closest('#btn-open-duyet')) openDuyet(); });
 
   // ---------------- Thông báo bật lên (Firebase Cloud Messaging) ----------------
   const FB = CFG.FIREBASE || null;
@@ -737,6 +957,7 @@
     else if (FB && isIOS && !standalone) html = `<div class="push-card">${icon('bell')}<div><b>Nhận thông báo việc trên iPhone</b><p>Mở bằng Safari, bấm nút Chia sẻ → <b>Thêm vào MH chính</b>, rồi mở app từ màn hình chính để bật thông báo.</p></div></div>`;
     else if (pushOK() && Notification.permission === 'denied') html = `<div class="push-card">${icon('bell')}<div><b>Thông báo đang bị chặn</b><p>Vào cài đặt trình duyệt, mục Thông báo, cho phép trang này rồi tải lại app.</p></div></div>`;
     else if (pushOK()) html = `<div class="push-card">${icon('bell')}<div><b>Bật thông báo trên máy này</b><p>Báo ngay khi có việc mới, có trả lời; 8:00 sáng nhắc việc chưa phản hồi.</p></div><button class="btn-primary sm" id="btn-push">Bật</button></div>`;
+    if (isAdmin() && S.me.choDuyet > 0) html = `<div class="push-card">${icon('check')}<div><b>${S.me.choDuyet} tài khoản chờ duyệt</b><p>Người mới đăng ký chưa xem được việc cho tới khi bạn duyệt.</p></div><button class="btn-primary sm" id="btn-open-duyet">Xem</button></div>` + html;
     box.innerHTML = html; box.hidden = !html;
   }
   document.addEventListener('click', async e => {
@@ -749,6 +970,7 @@
     if (!ma && !f) return;
     history.replaceState(null, '', location.pathname);
     if (f === 'cho') { S.filter = 'cho'; render(); }
+    if (f === 'duyet' && isAdmin()) openDuyet();
     if (ma) openTask(ma);
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
@@ -767,6 +989,7 @@
   }
   // Khởi động: có dữ liệu lần trước thì hiện ngay (dưới 1 giây), rồi cập nhật ngầm
   (async () => {
+    if (fbReturn()) return;
     const tk = getTk();
     let cache = null; try { const o = JSON.parse(localStorage.getItem('vnd_c_boot') || 'null'); cache = o && o.v; } catch (e) {}
     if (tk && cache && cache.me) {
